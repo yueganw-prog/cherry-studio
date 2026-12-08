@@ -165,6 +165,95 @@ describe('shared artifact acquisition', () => {
     expect(fs.readFileSync(path.join(toolchainDir, 'zip', 'mtmd.dll'), 'utf8')).toBe('projector library')
   })
 
+  it('installs chained symlinks from a tarball regardless of archive entry order', async () => {
+    Object.defineProperty(process, 'platform', { value: originalPlatform })
+    Object.defineProperty(process, 'arch', { value: originalArch })
+    const { create, extract } = await vi.importActual<typeof Tar>('tar')
+    extractMock.mockImplementationOnce(extract)
+
+    const srcDir = mkdtempSync(path.join(tmpdir(), 'llama-tar-src-'))
+    try {
+      const prefixDir = path.join(srcDir, 'llama-b12892')
+      fs.mkdirSync(prefixDir, { recursive: true })
+      fs.writeFileSync(path.join(prefixDir, 'libggml-metal.1.1.1.dylib'), 'metal-dylib-bytes')
+      fs.symlinkSync('libggml-metal.1.1.1.dylib', path.join(prefixDir, 'libggml-metal.1.dylib'))
+      fs.symlinkSync('libggml-metal.1.dylib', path.join(prefixDir, 'libggml-metal.dylib'))
+      fs.writeFileSync(path.join(prefixDir, 'llama-server'), 'server-bin')
+
+      const tgzPath = path.join(srcDir, 'llama.tar.gz')
+      await create({ gzip: true, cwd: srcDir, file: tgzPath }, [
+        'llama-b12892/libggml-metal.1.1.1.dylib',
+        'llama-b12892/libggml-metal.1.dylib',
+        'llama-b12892/libggml-metal.dylib',
+        'llama-b12892/llama-server'
+      ])
+      const bytes = fs.readFileSync(tgzPath)
+      vi.mocked(net.fetch).mockResolvedValueOnce(tarballResponse(bytes) as unknown as Response)
+      const platform = {
+        ...FIXTURE_ARTIFACT.platforms['linux-x64'],
+        tarballPrefix: 'llama-b12892/',
+        installSubdir: 'llama-chained',
+        entryFile: 'llama-server',
+        supportFiles: ['libggml-metal.1.1.1.dylib', 'libggml-metal.1.dylib', 'libggml-metal.dylib'],
+        tarballSha256: createHash('sha256').update(bytes).digest('hex'),
+        tarballUrls: ['https://example.com/llama.tar.gz']
+      }
+      await installArtifact(
+        { ...FIXTURE_ARTIFACT, platforms: { [`${originalPlatform}-${originalArch}`]: platform } },
+        new AbortController().signal,
+        undefined,
+        ['npmjs', 'npmmirror']
+      )
+      expect(fs.readFileSync(path.join(toolchainDir, 'llama-chained', 'libggml-metal.dylib'), 'utf8')).toBe(
+        'metal-dylib-bytes'
+      )
+    } finally {
+      rmSync(srcDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a tarball symlink pointing outside the allowlisted extract directory', async () => {
+    Object.defineProperty(process, 'platform', { value: originalPlatform })
+    Object.defineProperty(process, 'arch', { value: originalArch })
+    const { create, extract } = await vi.importActual<typeof Tar>('tar')
+    extractMock.mockImplementationOnce(extract)
+
+    const srcDir = mkdtempSync(path.join(tmpdir(), 'llama-tar-escape-'))
+    try {
+      const prefixDir = path.join(srcDir, 'llama-b12892')
+      fs.mkdirSync(prefixDir, { recursive: true })
+      fs.symlinkSync('../outside-secret', path.join(prefixDir, 'libggml-metal.dylib'))
+      fs.writeFileSync(path.join(prefixDir, 'llama-server'), 'server-bin')
+
+      const tgzPath = path.join(srcDir, 'escape.tar.gz')
+      await create({ gzip: true, cwd: srcDir, file: tgzPath }, [
+        'llama-b12892/libggml-metal.dylib',
+        'llama-b12892/llama-server'
+      ])
+      const bytes = fs.readFileSync(tgzPath)
+      vi.mocked(net.fetch).mockResolvedValueOnce(tarballResponse(bytes) as unknown as Response)
+      const platform = {
+        ...FIXTURE_ARTIFACT.platforms['linux-x64'],
+        tarballPrefix: 'llama-b12892/',
+        installSubdir: 'llama-escape',
+        entryFile: 'llama-server',
+        supportFiles: ['libggml-metal.dylib'],
+        tarballSha256: createHash('sha256').update(bytes).digest('hex'),
+        tarballUrls: ['https://example.com/escape.tar.gz']
+      }
+      await expect(
+        installArtifact(
+          { ...FIXTURE_ARTIFACT, platforms: { [`${originalPlatform}-${originalArch}`]: platform } },
+          new AbortController().signal,
+          undefined,
+          ['npmjs', 'npmmirror']
+        )
+      ).rejects.toThrow(/outside allowlist|escapes extract dir/)
+    } finally {
+      rmSync(srcDir, { recursive: true, force: true })
+    }
+  })
+
   afterEach(() => {
     Object.defineProperty(process, 'platform', { value: originalPlatform })
     Object.defineProperty(process, 'arch', { value: originalArch })

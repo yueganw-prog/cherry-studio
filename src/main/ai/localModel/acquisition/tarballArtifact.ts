@@ -4,6 +4,8 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 
+import type { ReadEntry } from 'tar'
+
 import { application } from '@application'
 import { loggerService } from '@logger'
 
@@ -194,11 +196,22 @@ async function extractPlatformFiles(
     return
   }
   const { extract } = await import('tar')
+  // node-tar skips a symlink whose target on disk is already a symlink; extract
+  // allowlisted relative symlinks ourselves after regular files land.
+  const symlinks = new Map<string, string>()
   const options = {
     cwd: extractDir,
     strip: platform.tarballPrefix.split('/').filter(Boolean).length,
-    filter: (entryPath: string) =>
-      entryPath.startsWith(platform.tarballPrefix) && wanted.has(entryPath.slice(platform.tarballPrefix.length))
+    filter: (entryPath: string, entry: fs.Stats | ReadEntry) => {
+      if (!entryPath.startsWith(platform.tarballPrefix)) return false
+      const rel = entryPath.slice(platform.tarballPrefix.length)
+      if (!wanted.has(rel)) return false
+      if ('type' in entry && entry.type === 'SymbolicLink' && entry.linkpath) {
+        symlinks.set(rel, entry.linkpath)
+        return false
+      }
+      return true
+    }
   }
   if (tarballPath.endsWith('.tar.xz')) {
     const { default: xz } = await import('xz-decompress')
@@ -209,6 +222,20 @@ async function extractPlatformFiles(
     })
   } else {
     await extract({ ...options, file: tarballPath })
+  }
+  const resolvedRoot = path.resolve(extractDir)
+  for (const [rel, linkpath] of symlinks) {
+    if (path.isAbsolute(linkpath) || linkpath.startsWith('/') || linkpath.startsWith('\\')) {
+      throw new Error(`tarball symlink escapes extract dir: ${platform.tarballPrefix}${rel}`)
+    }
+    const dest = path.join(resolvedRoot, rel)
+    const target = path.resolve(path.dirname(dest), linkpath)
+    const targetRel = path.relative(resolvedRoot, target).split(path.sep).join('/')
+    if (target === resolvedRoot || targetRel.startsWith('..') || !wanted.has(targetRel)) {
+      throw new Error(`tarball symlink target is outside allowlist: ${platform.tarballPrefix}${rel}`)
+    }
+    await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+    await fs.promises.symlink(linkpath, dest)
   }
   for (const file of wanted) {
     if (!fs.existsSync(path.join(extractDir, file))) {
